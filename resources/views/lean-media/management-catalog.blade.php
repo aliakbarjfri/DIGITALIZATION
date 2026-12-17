@@ -17,8 +17,13 @@
     deleteConfirmLabel: 'Ya, hapus',
     pendingDeleteForm: null,
     askDelete(event, title, message, label = 'Ya, hapus') { this.pendingDeleteForm = event.currentTarget; this.deleteTitle = title; this.deleteMessage = message; this.deleteConfirmLabel = label; this.deleteDialogOpen = true; },
-    cancelDelete() { this.deleteDialogOpen = false; this.pendingDeleteForm = null; },
-    submitDelete() { const form = this.pendingDeleteForm; this.cancelDelete(); if (form) HTMLFormElement.prototype.submit.call(form); },
+    cancelDelete() { this.deleteDialogOpen = false; this.pendingDeleteForm = null; this.clearAddModelState(); },
+    submitDelete() {
+        const form = this.pendingDeleteForm;
+        if (form) this.persistAddModelState();
+        this.deleteDialogOpen = false; this.pendingDeleteForm = null;
+        if (form) HTMLFormElement.prototype.submit.call(form);
+    },
     toggleMedia(id, checked) {
         this.picked = checked ? [...new Set([...this.picked, Number(id)])] : this.picked.filter(value => value !== Number(id));
     },
@@ -29,13 +34,39 @@
         const file = event.target.files?.[0];
         this.coverPreview = file ? URL.createObjectURL(file) : null;
     },
+    persistAddModelState() {
+        if (!this.showAddModel) return;
+        sessionStorage.setItem('digi-add-model-state', JSON.stringify({
+            picked: this.picked, selectedProcesses: this.selectedProcesses,
+            showAddMedia: this.showAddMedia, showManageMedia: this.showManageMedia,
+            managedProcessMedia: this.managedProcessMedia
+        }));
+    },
+    restoreAddModelState() {
+        const saved = sessionStorage.getItem('digi-add-model-state');
+        if (!saved) return;
+        sessionStorage.removeItem('digi-add-model-state');
+        try {
+            const state = JSON.parse(saved);
+            this.showAddModel = true;
+            this.picked = (state.picked || []).map(Number);
+            this.selectedProcesses = (state.selectedProcesses || []).map(Number);
+            this.showAddMedia = Boolean(state.showAddMedia);
+            this.showManageMedia = Boolean(state.showManageMedia);
+            this.managedProcessMedia = state.managedProcessMedia === null ? null : Number(state.managedProcessMedia);
+        } catch (error) {
+            this.clearAddModelState();
+        }
+    },
+    clearAddModelState() { sessionStorage.removeItem('digi-add-model-state'); },
     cancelAddModel() {
+        this.clearAddModelState();
         const form = document.getElementById('digi-model-form');
         if (form) HTMLFormElement.prototype.reset.call(form);
         this.picked = []; this.selectedProcesses = []; this.coverPreview = null; this.savingModel = false;
         this.showAddModel = false;
     }
-}">
+}" x-init="restoreAddModelState()">
     @if (! $schemaReady)
         <div class="alert alert-warning" role="status"><strong>Pratinjau antarmuka.</strong> Tampilan bisa dilihat, tetapi fitur simpan nonaktif sampai migration dijalankan dan tabel DIGITALIZATION_ tersedia.</div>
     @endif
@@ -137,7 +168,7 @@
                                     <button type="button" class="btn btn-sm btn-outline-secondary" @click="showManageMedia = !showManageMedia; showAddMedia = false"><i class="bi bi-gear"></i> Kelola Media Kerja</button>
                                 </div>
                                 <div class="digi-inline-management" x-show="showAddMedia" x-cloak>
-                                    <form class="digi-inline-form digi-media-add-form" method="post" action="{{ route('management.media.store') }}">@csrf
+                                    <form class="digi-inline-form digi-media-add-form" method="post" action="{{ route('management.media.store') }}" @submit="persistAddModelState()">@csrf
                                         <input class="form-control form-control-sm" name="name" required maxlength="100" placeholder="Contoh: SOP">
                                         <button class="btn btn-sm btn-primary" @disabled(! $schemaReady)><i class="bi bi-check-lg"></i> Simpan Media</button>
                                     </form>
@@ -146,11 +177,11 @@
                                     <strong>Daftar Media Kerja</strong>
                                     @foreach($media as $item)
                                         <div class="digi-inline-managed-row">
-                                            <form method="post" action="{{ route('management.media.update', $item->id) }}">@csrf @method('PUT')
+                                            <form method="post" action="{{ route('management.media.update', $item->id) }}" @submit="persistAddModelState()">@csrf @method('PUT')
                                                 <input class="form-control form-control-sm" name="name" value="{{ $item->name }}" required>
                                                 <button class="btn btn-sm btn-outline-primary">Simpan</button>
                                             </form>
-                                            <form method="post" action="{{ route('management.media.update', $item->id) }}">@csrf @method('PUT')
+                                            <form method="post" action="{{ route('management.media.update', $item->id) }}" @submit="persistAddModelState()">@csrf @method('PUT')
                                                 <input type="hidden" name="is_active" value="{{ $item->is_active ? 0 : 1 }}">
                                                 <button class="btn btn-sm btn-outline-warning">{{ $item->is_active ? 'Nonaktifkan' : 'Aktifkan' }}</button>
                                             </form>
@@ -194,7 +225,7 @@
                                         @foreach($media as $managedMedia)
                                             <div x-show="Number(item.id) === {{ $managedMedia->id }}">
                                                 @if($managedMedia->is_active)
-                                                    <form class="digi-inline-form digi-add-process-form" method="post" action="{{ route('management.processes.store') }}">@csrf
+                                                    <form class="digi-inline-form digi-add-process-form" method="post" action="{{ route('management.processes.store') }}" @submit="persistAddModelState()">@csrf
                                                         <input type="hidden" name="media_id" value="{{ $managedMedia->id }}">
                                                         <input class="form-control form-control-sm" name="name" required maxlength="150" placeholder="Nama proses baru">
                                                         <button class="btn btn-sm btn-primary" @disabled(! $schemaReady)>Tambah Proses</button>
@@ -202,11 +233,11 @@
                                                 @endif
                                                 @foreach($managedMedia->processes as $managedProcess)
                                                     <div class="digi-inline-managed-row">
-                                                        <form method="post" action="{{ route('management.processes.update', $managedProcess->id) }}">@csrf @method('PUT')
+                                                        <form method="post" action="{{ route('management.processes.update', $managedProcess->id) }}" @submit="persistAddModelState()">@csrf @method('PUT')
                                                             <input class="form-control form-control-sm" name="name" value="{{ $managedProcess->name }}" required>
                                                             <button class="btn btn-sm btn-outline-primary">Simpan</button>
                                                         </form>
-                                                        <form method="post" action="{{ route('management.processes.update', $managedProcess->id) }}">@csrf @method('PUT')
+                                                        <form method="post" action="{{ route('management.processes.update', $managedProcess->id) }}" @submit="persistAddModelState()">@csrf @method('PUT')
                                                             <input type="hidden" name="is_active" value="{{ $managedProcess->is_active ? 0 : 1 }}">
                                                             <button class="btn btn-sm btn-outline-warning">{{ $managedProcess->is_active ? 'Nonaktifkan' : 'Aktifkan' }}</button>
                                                         </form>

@@ -22,6 +22,13 @@ use Symfony\Component\Process\Process;
 
 class DigitalizationController extends Controller
 {
+    public function dashboard()
+    {
+        $schemaReady = $this->schemaReady();
+
+        return view('lean-media.dashboard', compact('schemaReady'));
+    }
+
     public function catalog(Request $request)
     {
         $search = mb_substr(trim((string) $request->query('q', '')), 0, 100);
@@ -95,32 +102,45 @@ class DigitalizationController extends Controller
         ]);
     }
 
-    public function documentInfo(int $document)
+    public function documentInfo(Request $request, int $document)
     {
         $item = DigitalizationProcessDocument::with('modelProcess.process.media')->findOrFail($document);
         $path = $this->localPdfPath($item->file_path);
         abort_if($path === null, 404, 'Berkas PDF tidak ditemukan.');
 
         $pageCount = $this->countPdfPages($path);
-        $isSop = Str::upper((string) $item->modelProcess->process->media->code) === 'SOP';
-        // Smalot parses every embedded stream into memory. Large scanned SOPs
+        // Smalot parses every embedded stream into memory. Large scanned PDFs
         // can exceed PHP's memory limit, so let the browser OCR the visible page.
-        $textExtractionDeferred = (filesize($path) ?: 0) > 10 * 1024 * 1024;
-        // SOP names must come from the PROSES row detected from the page image,
-        // or from a user correction. PdfParser's reading order mixes columns.
-        $pageProcesses = $textExtractionDeferred
-            ? array_fill(0, $pageCount, null)
-            : ($isSop
-            ? $this->extractPdfSopProcessNames($path, $pageCount)
-            : $this->extractPdfProcessNames($path, $pageCount));
+        // The detail viewer only needs page count. Parsing every PDF page just
+        // to populate auxiliary process labels can fail on unusual PDFs and
+        // prevent the entire document from opening. The management screen opts
+        // into this slower scan explicitly.
+        $includeProcessNames = $request->boolean('include_process_names');
+        $textExtractionDeferred = ! $includeProcessNames || (filesize($path) ?: 0) > 10 * 1024 * 1024;
+        $pageProcesses = array_fill(0, $pageCount, null);
+        if ($includeProcessNames && ! $textExtractionDeferred) {
+            try {
+                // Use the coordinate-based PROSES row reader for every PDF so
+                // text from adjacent columns or instruction steps is excluded.
+                $pageProcesses = $this->extractPdfProcessNamesFromHeader($path, $pageCount);
+            } catch (\Throwable $exception) {
+                report($exception);
+                // Keep page count available even when text extraction fails.
+            }
+        }
         $pageProcessStatuses = array_fill(0, $pageCount, null);
         $pageProcessNamesReady = false;
-        if ($this->pageProcessNameSchemaReady() && $isSop) {
-            $savedNames = DigitalizationProcessPageName::where('document_id', $item->id)->get()->keyBy('page_number');
+        if ($this->pageProcessNameSchemaReady()) {
+            try {
+                $savedNames = DigitalizationProcessPageName::where('document_id', $item->id)->get()->keyBy('page_number');
+            } catch (\Throwable $exception) {
+                report($exception);
+                $savedNames = collect();
+            }
             foreach ($savedNames as $pageNumber => $savedName) {
                 $pageIndex = (int) $pageNumber - 1;
                 if ($pageIndex >= 0 && $pageIndex < $pageCount) {
-                    if ($savedName->detection_status === 'manual' || (! $textExtractionDeferred && empty($pageProcesses[$pageIndex]))) {
+                    if ($savedName->detection_status === 'manual' || empty($pageProcesses[$pageIndex])) {
                         $pageProcesses[$pageIndex] = $savedName->process_name;
                         $pageProcessStatuses[$pageIndex] = $savedName->detection_status;
                     } elseif (! empty($pageProcesses[$pageIndex])) {
@@ -147,7 +167,6 @@ class DigitalizationController extends Controller
         abort_if($page < 1, 404);
 
         $item = DigitalizationProcessDocument::with('modelProcess.process.media')->findOrFail($document);
-        abort_unless(Str::upper((string) $item->modelProcess->process->media->code) === 'SOP', 422, 'Deteksi nama per halaman hanya berlaku untuk SOP.');
         $pdfPath = $this->localPdfPath($item->file_path);
         abort_if($pdfPath === null, 404, 'Berkas PDF tidak ditemukan.');
         abort_if($page > $this->countPdfPages($pdfPath), 422, 'Nomor halaman melebihi jumlah halaman PDF.');
@@ -194,12 +213,17 @@ class DigitalizationController extends Controller
             Storage::disk('local')->makeDirectory($cacheDirectory);
             $prefix = dirname($imagePath).DIRECTORY_SEPARATOR.'page-render';
             $process = new Process([
-                config('lean_media.pdftoppm_binary', 'pdftoppm'), '-f', (string) $page, '-l', (string) $page,
+                $this->resolvePdfBinary('pdftoppm_binary', 'pdftoppm.exe'), '-f', (string) $page, '-l', (string) $page,
                 '-singlefile', '-png', '-r', '150', $pdfPath, $prefix,
             ]);
             $process->setTimeout(120);
-            $process->run();
-            abort_unless($process->isSuccessful() && is_file($prefix.'.png'), 500, 'Gagal merender halaman PDF.');
+            try {
+                $process->run();
+            } catch (\Throwable $exception) {
+                report($exception);
+                abort(503, 'Program pembaca PDF (pdftoppm) tidak tersedia atau tidak dapat dijalankan di server.');
+            }
+            abort_unless($process->isSuccessful() && is_file($prefix.'.png'), 503, 'Program pembaca PDF gagal merender halaman ini.');
             rename($prefix.'.png', $imagePath);
         }
 
@@ -232,7 +256,7 @@ class DigitalizationController extends Controller
     }
 
     /** Read only the PDF text row to the right of the "PROSES" label. */
-    private function extractPdfSopProcessNames(string $path, int $pageCount): array
+    private function extractPdfProcessNamesFromHeader(string $path, int $pageCount): array
     {
         $names = array_fill(0, $pageCount, null);
 
@@ -338,12 +362,68 @@ class DigitalizationController extends Controller
         return strtolower(pathinfo($path, PATHINFO_EXTENSION)) === 'pdf' ? $path : null;
     }
 
+    private function resolvePdfBinary(string $configKey, string $binaryName): string
+    {
+        $configured = trim((string) config('lean_media.'.$configKey, ''));
+        if ($configured !== '' && is_file($configured)) {
+            return $configured;
+        }
+
+        $names = array_unique(array_filter([
+            $configured !== '' ? basename(str_replace('\\', '/', $configured)) : null,
+            $binaryName,
+            pathinfo($binaryName, PATHINFO_FILENAME),
+        ]));
+        $pathEntries = explode(PATH_SEPARATOR, (string) (getenv('PATH') ?: ''));
+        foreach ($pathEntries as $directory) {
+            $directory = trim($directory);
+            if ($directory === '') continue;
+            foreach ($names as $name) {
+                $candidate = rtrim($directory, '/\\\\').DIRECTORY_SEPARATOR.$name;
+                if (is_file($candidate)) return $candidate;
+            }
+        }
+
+        // WindowsApps versions change during runtime updates. Find the newest
+        // locally installed Poppler executable instead of keeping a stale path.
+        if (PHP_OS_FAMILY === 'Windows') {
+            $programFiles = rtrim((string) (getenv('ProgramFiles') ?: 'C:\\Program Files'), '/\\\\');
+            $separator = DIRECTORY_SEPARATOR;
+            $pattern = $programFiles.$separator.'WindowsApps'.$separator.'OpenAI.CodexPrimaryRuntime.*'.$separator.'dependencies'.$separator.'native'.$separator.'poppler'.$separator.'Library'.$separator.'bin'.$separator.$binaryName;
+            $candidates = glob($pattern) ?: [];
+            usort($candidates, static function (string $left, string $right): int {
+                $modified = (filemtime($right) ?: 0) <=> (filemtime($left) ?: 0);
+                return $modified !== 0 ? $modified : strcmp($right, $left);
+            });
+            foreach ($candidates as $candidate) {
+                if (is_file($candidate)) return $candidate;
+            }
+        }
+
+        // Allow Symfony Process to resolve a standard executable name via PATH.
+        return $configured !== '' ? $configured : pathinfo($binaryName, PATHINFO_FILENAME);
+    }
+
     private function countPdfPages(string $path): int
     {
-        $process = new Process([config('lean_media.pdfinfo_binary', 'pdfinfo'), $path]);
+        $process = new Process([$this->resolvePdfBinary('pdfinfo_binary', 'pdfinfo.exe'), $path]);
         $process->setTimeout(45);
-        $process->run();
-        abort_unless($process->isSuccessful() && preg_match('/^Pages:\s+(\d+)/mi', $process->getOutput(), $matches), 500, 'Jumlah halaman PDF tidak dapat dibaca.');
+        try {
+            $process->run();
+        } catch (\Throwable $exception) {
+            report($exception);
+            abort(503, 'Program pembaca PDF (pdfinfo) tidak tersedia atau tidak dapat dijalankan di server.');
+        }
+        if (! $process->isSuccessful() || ! preg_match('/^Pages:\s+(\d+)/mi', $process->getOutput(), $matches)) {
+            logger()->error('pdfinfo gagal membaca halaman PDF.', [
+                'binary' => $this->resolvePdfBinary('pdfinfo_binary', 'pdfinfo.exe'),
+                'pdf' => $path,
+                'exit_code' => $process->getExitCode(),
+                'stdout' => mb_substr($process->getOutput(), 0, 2000),
+                'stderr' => mb_substr($process->getErrorOutput(), 0, 2000),
+            ]);
+            abort(503, 'Program pdfinfo gagal membaca jumlah halaman PDF.');
+        }
 
         return (int) $matches[1];
     }
@@ -691,12 +771,14 @@ class DigitalizationController extends Controller
             'original_name' => $file->getClientOriginalName(), 'file_path' => $path,
             'mime_type' => $file->getMimeType() ?: 'application/octet-stream', 'file_size' => $file->getSize(),
         ]);
-        if (Str::upper((string) $item->modelProcess->process->media->code) === 'SOP') {
+        if (strtolower(pathinfo($path, PATHINFO_EXTENSION)) === 'pdf') {
             if ($this->pageProcessNameSchemaReady()) $item->pageProcessNames()->delete();
+
             return redirect()->route('management.models.show', ['model' => $item->modelProcess->model_id])
-                ->with('success', 'PDF SOP diperbarui. Deteksi nama proses dapat dijalankan per halaman.');
+                ->with('success', 'PDF berhasil diganti. Pratinjau dan nama proses halaman akan dimuat ulang dari file terbaru.');
         }
-        return back()->with('success', 'Dokumen PDF diperbarui. Berkas sebelumnya tetap disimpan.');
+
+        return back()->with('success', 'Dokumen berhasil diganti.');
     }
 
     public function destroyDocument(int $document)
@@ -726,8 +808,7 @@ class DigitalizationController extends Controller
         $path = $file->store('digitalization/page-videos/'.$item->modelProcess->model_id.'/'.$item->id, 'public');
         $processName = trim((string) ($data['process_name'] ?? '')) ?: null;
         $pageNumber = (int) $data['page_number'];
-        $isSop = Str::upper((string) $item->modelProcess->process->media->code) === 'SOP';
-        $pageVideo = DB::transaction(function () use ($item, $pageNumber, $processName, $file, $path, $isSop, $data) {
+        $pageVideo = DB::transaction(function () use ($item, $pageNumber, $processName, $file, $path, $data) {
             $video = DigitalizationProcessPageVideo::updateOrCreate(
                 ['document_id' => $item->id, 'page_number' => $pageNumber],
                 [
@@ -739,7 +820,7 @@ class DigitalizationController extends Controller
                 ],
             );
 
-            if ($isSop && $processName && $this->pageProcessNameSchemaReady()) {
+            if ($processName && $this->pageProcessNameSchemaReady()) {
                 DigitalizationProcessPageName::updateOrCreate(
                     ['document_id' => $item->id, 'page_number' => $pageNumber],
                     [

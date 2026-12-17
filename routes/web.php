@@ -3,7 +3,8 @@
 use App\Http\Controllers\DigitalizationController;
 use Illuminate\Support\Facades\Route;
 
-Route::get('/', [DigitalizationController::class, 'catalog'])->name('areas.index');
+Route::get('/', [DigitalizationController::class, 'dashboard'])->name('dashboard');
+Route::get('/leanmedia', [DigitalizationController::class, 'catalog'])->name('areas.index');
 Route::get('/models/{model}', [DigitalizationController::class, 'detail'])->whereNumber('model')->name('media.show');
 Route::get('/media-documents/{document}', [DigitalizationController::class, 'downloadDocument'])->whereNumber('document')->name('media.documents.open');
 Route::get('/media-documents/{document}/info', [DigitalizationController::class, 'documentInfo'])->whereNumber('document')->name('media.documents.info');

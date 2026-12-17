@@ -66,8 +66,12 @@
                                     <a href="{{ asset('storage/'.$document->file_path) }}" target="_blank" rel="noopener">{{ $document->original_name }}</a>
                                     <small>{{ $document->file_size ? number_format($document->file_size / 1048576, 1).' MB' : '' }}</small>
                                     <form method="post" action="{{ route('management.documents.update', $document->id) }}" enctype="multipart/form-data">@csrf @method('PUT')
-                                        <label class="btn btn-sm btn-outline-primary mb-0">Ganti<input hidden type="file" name="document" accept="{{ $uploadAccept }}" required onchange="this.form.submit()"></label>
+                                        <label class="btn btn-sm btn-outline-primary mb-0">Ganti<input hidden type="file" name="document" accept="{{ $uploadAccept }}" required onchange="startDocumentReplacement(this)"></label>
                                     </form>
+                                    <div class="digi-document-replace-progress" role="status" aria-live="polite" hidden>
+                                        <span class="spinner-border spinner-border-sm" aria-hidden="true"></span>
+                                        <span><strong class="digi-document-replace-status">Mengunggah dokumen…</strong><small> Pratinjau dan jumlah halaman akan diperbarui setelah selesai.</small></span>
+                                    </div>
                                     <form method="post" action="{{ route('management.documents.destroy', $document->id) }}" @submit.prevent="askDelete($event, 'Hapus dokumen?', @js('Hapus '.$document->original_name.' dari daftar? Berkas fisiknya tetap tersimpan.'))">@csrf @method('DELETE')
                                         <button class="btn btn-sm btn-outline-danger">Hapus</button>
                                     </form>
@@ -81,17 +85,18 @@
                             @foreach($assignment->documents as $document)
                             @if(strtolower((string) $document->mime_type) === 'application/pdf' || strtolower(pathinfo($document->file_path, PATHINFO_EXTENSION)) === 'pdf')
                                 @php($existingPageVideos = $pageVideoSchemaReady ? $document->pageVideos->map(fn ($video) => ['id' => $video->id, 'page' => $video->page_number, 'name' => $video->original_name, 'process_name' => $video->process_name, 'url' => asset('storage/'.$video->video_path), 'size' => $video->file_size])->values() : collect())
-                                @php($existingPageProcessNames = $pageProcessNameSchemaReady && $mediaCode === 'SOP' ? $document->pageProcessNames->map(fn ($entry) => ['page' => $entry->page_number, 'name' => $entry->process_name, 'status' => $entry->detection_status])->values() : collect())
+                                @php($existingPageProcessNames = $pageProcessNameSchemaReady ? $document->pageProcessNames->map(fn ($entry) => ['page' => $entry->page_number, 'name' => $entry->process_name, 'status' => $entry->detection_status])->values() : collect())
                                 <section class="digi-page-video-editor" id="page-video-{{ $document->id }}" x-data="{
-                                    infoUrl: @js(route('media.documents.info', $document->id)),
+                                    infoUrl: @js(route('media.documents.info', $document->id).'?include_process_names=1&v='.md5($document->file_path)),
                                     pageUrlBase: @js(route('media.documents.page', ['document' => $document->id, 'page' => 1])),
+                                    documentVersion: @js(md5($document->file_path)),
                                     saveUrl: @js(route('management.documents.page-videos.store', $document->id)),
                                     deleteUrlBase: @js(route('management.page-videos.destroy', 999999)),
                                     pageNameSaveUrl: @js(route('management.documents.page-process-names.update', ['document' => $document->id, 'page' => 999999])),
-                                    documentId: {{ $document->id }}, mediaCode: @js($mediaCode), pageVideos: @js($existingPageVideos), pageProcessNameSchemaReady: @js($pageProcessNameSchemaReady && $mediaCode === 'SOP'),
+                                    documentId: {{ $document->id }}, mediaCode: @js($mediaCode), pageVideos: @js($existingPageVideos), pageProcessNameSchemaReady: @js($pageProcessNameSchemaReady),
                                     page: 1, pageCount: 0, processPages: @js($existingPageProcessNames), pdfTextProcessNames: [], pageProcessTextDeferred: false, processName: '', loading: true, error: '', nameReadRequest: 0, savingProcessName: false, processNameSaveError: '', detectingCurrentPage: false, scanRunning: false, scanProgress: 0, scanMessage: '', uploadingVideo: false, videoUploadPercent: 0, videoUploadStatus: '', videoUploadError: '',
-                                    pageUrl() { return this.pageUrlBase.replace(/\/1$/, '/' + this.page); },
-                                    pageUrlFor(value) { return this.pageUrlBase.replace(/\/1$/, '/' + value); },
+                                    pageUrl() { return this.pageUrlBase.replace(/\/1$/, '/' + this.page) + '?v=' + this.documentVersion; },
+                                    pageUrlFor(value) { return this.pageUrlBase.replace(/\/1$/, '/' + value) + '?v=' + this.documentVersion; },
                                     videoForPage() { return this.pageVideos.find(video => Number(video.page) === Number(this.page)) || null; },
                                     processPage() { return this.processPages.find(entry => Number(entry.page) === Number(this.page)) || { page: this.page, name: '', status: null }; },
                                     processLabel(entry) { return entry.name || (entry.status === 'not_detected' ? 'PROSES tidak terdeteksi' : 'Belum dibaca'); },
@@ -105,7 +110,14 @@
                                         this.loading = true; this.error = '';
                                         try {
                                             const response = await fetch(this.infoUrl, { headers: { 'Accept': 'application/json' } });
-                                            if (!response.ok) throw new Error('Info PDF tidak dapat dibaca.');
+                                            if (!response.ok) {
+                                                let detail = '';
+                                                try {
+                                                    const error = await response.json();
+                                                    detail = error.message || error.error || '';
+                                                } catch {}
+                                                throw new Error(detail || `Info PDF gagal dimuat (HTTP ${response.status}).`);
+                                            }
                                             const data = await response.json();
                                             this.pageCount = Number(data.page_count) || 1;
                                             this.pageProcessTextDeferred = data.page_process_text_deferred === true;
@@ -126,11 +138,8 @@
                                     },
                                     updatePageName() {
                                         this.processNameSaveError = '';
-                                        if (this.mediaCode === 'SOP') {
-                                            this.processName = this.processPage().name || '';
-                                            if (!this.processName && this.pageProcessTextDeferred) this.recognizeCurrentPage();
-                                            return;
-                                        }
+                                        this.processName = this.processPage().name || '';
+                                        if (this.processName) return;
                                         this.recognizeCurrentPage();
                                     },
                                     async recognizeCurrentPage() {
@@ -148,7 +157,7 @@
                                     },
                                     async detectPageProcessName(page) {
                                         const extractedTextName = this.pdfTextProcessNames[page - 1] || '';
-                                        if (this.mediaCode === 'SOP' && extractedTextName) return extractedTextName;
+                                        if (extractedTextName) return extractedTextName;
                                         try {
                                             const image = new Image(); image.src = this.pageUrlFor(page); await image.decode();
                                             const parseProcessLine = (text, valueOnly = false) => {
@@ -156,16 +165,13 @@
                                                 if (valueOnly) {
                                                     return cleanProcessValue(lines[0] || '');
                                                 }
-                                                const processLabel = this.mediaCode === 'SOP'
-                                                    ? /\bPROSES\s*[:：]?\s*(.*)$/i
-                                                    : /\bPROSES\s*:?\s*(.*)$/i;
+                                                const processLabel = /\bPROSES\s*[:：]\s*(.*)$/i;
                                                 const processIndex = lines.findIndex(value => processLabel.test(value));
                                                 if (processIndex < 0) return '';
                                                 const processLine = lines[processIndex];
                                                 const processMatch = processLine.match(processLabel);
                                                 let name = processMatch?.[1]?.trim() || '';
                                                 if (!name) name = lines[processIndex + 1] || '';
-                                                if (!name && this.mediaCode !== 'SOP') name = lines.slice(processIndex + 1, processIndex + 4).find(value => !/^(STANDARD OPERATION PROCEDURE|PREPARATION|ASSEMBLING(?:\b|$)|MAIN QUALITY CHECKING POINT|NAMA MODEL|PT\.)/i.test(value)) || '';
                                                 return cleanProcessValue(name);
                                             };
                                             const cleanProcessValue = value => {
@@ -173,13 +179,11 @@
                                                 if (!cleaned || /^(?:STANDARD OPERATION|PROSEDUR|MAIN QUALITY|PASTIKAN|PERHATIKAN|KOMPONEN|LANGKAH JAHITAN|JARAK TEPI|QUALITY CHECKING)/i.test(cleaned)) return '';
                                                 return cleaned;
                                             };
-                                            const crops = this.mediaCode === 'SOP'
-                                                ? [
+                                        const crops = [
                                                     { x: .08, y: .045, width: .82, height: .24, scale: 3, mode: 'sparse' },
                                                     { x: .12, y: .08, width: .68, height: .18, scale: 4, mode: 'sparse' },
                                                     { x: .12, y: .1, width: .65, height: .09, scale: 5, mode: 'sparse' },
-                                                ]
-                                                : [{ x: 0, y: .05, width: .69, height: .15, scale: 2 }];
+                                                ];
                                             for (const crop of crops) {
                                                 const canvas = document.createElement('canvas');
                                                 canvas.width = Math.round(image.naturalWidth * crop.width * crop.scale);
@@ -280,14 +284,13 @@
                                         const uploadPage = Number(this.page);
                                         const pageEntry = this.processPage();
                                         const enteredName = String(this.processName || '').trim();
-                                        const pageName = this.mediaCode === 'SOP'
-                                            ? (enteredName && !['PROSES tidak ada', 'Belum dibaca'].includes(enteredName) && !enteredName.startsWith('Membaca') ? enteredName : String(pageEntry.name || '').trim())
-                                            : '';
+                                        const pageName = enteredName && !['PROSES tidak ada', 'Belum dibaca'].includes(enteredName) && !enteredName.startsWith('Membaca')
+                                            ? enteredName : String(pageEntry.name || '').trim();
                                         const source = pageName && (pageName !== String(pageEntry.name || '').trim() || pageEntry.status === 'manual') ? 'manual' : 'detected';
                                         const formData = new FormData(form);
                                         formData.set('page_number', String(uploadPage));
                                         formData.set('process_name', pageName);
-                                        if (this.mediaCode === 'SOP') formData.set('process_name_source', source);
+                                        formData.set('process_name_source', source);
 
                                         this.uploadingVideo = true;
                                         this.videoUploadPercent = 0;
@@ -313,7 +316,7 @@
                                                 const existingIndex = this.pageVideos.findIndex(item => Number(item.page) === Number(video.page));
                                                 if (existingIndex >= 0) this.pageVideos.splice(existingIndex, 1, video);
                                                 else this.pageVideos.push(video);
-                                                if (this.mediaCode === 'SOP' && pageName) {
+                                                if (pageName) {
                                                     const savedName = this.processPages[uploadPage - 1];
                                                     if (savedName) { savedName.name = pageName; savedName.status = source; }
                                                 }
@@ -342,7 +345,7 @@
                                     async goToPage(value) { const next = Math.max(1, Math.min(this.pageCount || 1, Number(value) || 1)); if (next === this.page) return; this.page = next; this.updatePageName(); },
                                     videoDeleteUrl() { return this.deleteUrlBase.replace(/\/999999$/, '/' + (this.videoForPage()?.id || '')); }
                                 }">
-                                            <div class="digi-page-video-heading"><div><h6><i class="bi bi-camera-video"></i> Video per Halaman PDF</h6><p x-show="mediaCode === 'SOP'">Deteksi dan simpan nama proses per halaman, atau jalankan deteksi semua halaman bila diperlukan.</p><p x-show="mediaCode !== 'SOP'">Pilih halaman untuk memasangkan video. Deteksi nama otomatis belum diaktifkan untuk media ini.</p></div><span x-text="'Halaman ' + page + ' / ' + (pageCount || '…')"></span></div>
+                                            <div class="digi-page-video-heading"><div><h6><i class="bi bi-camera-video"></i> Video per Halaman PDF</h6><p>Deteksi dan simpan nama proses tiap halaman dari baris PROSES :, atau jalankan deteksi semua halaman.</p></div><span x-text="'Halaman ' + page + ' / ' + (pageCount || '…')"></span></div>
                                     <div class="digi-page-video-layout">
                                         <div class="digi-page-preview-panel">
                                             <div class="digi-page-preview-toolbar">
@@ -358,8 +361,8 @@
                                         </div>
                                         <div class="digi-page-video-form-panel">
                                             <div class="digi-page-current"><i class="bi bi-file-earmark-pdf"></i><span>PDF yang sedang dikelola</span><strong x-text="'Halaman ' + page + ' / ' + (pageCount || '…')"></strong></div>
-                                            <div class="digi-process-scan" x-show="mediaCode === 'SOP'">
-                                                <div class="digi-process-scan-heading"><span><i class="bi" :class="scanRunning ? 'bi-arrow-repeat' : 'bi-check-circle'"></i> <b x-text="scanRunning ? 'Mendeteksi nama proses SOP' : (scanMessage || 'Deteksi nama proses per halaman')"></b></span><small x-show="scanRunning || scanProgress" x-text="scanProgress + ' / ' + pageCount + ' halaman'"></small></div>
+                                            <div class="digi-process-scan">
+                                                <div class="digi-process-scan-heading"><span><i class="bi" :class="scanRunning ? 'bi-arrow-repeat' : 'bi-check-circle'"></i> <b x-text="scanRunning ? 'Mendeteksi nama proses' : (scanMessage || 'Deteksi nama proses per halaman')"></b></span><small x-show="scanRunning || scanProgress" x-text="scanProgress + ' / ' + pageCount + ' halaman'"></small></div>
                                                 <div class="progress" x-show="scanRunning"><div class="progress-bar progress-bar-striped progress-bar-animated" :style="'width:' + Math.max(4, (scanProgress / Math.max(1, pageCount)) * 100) + '%'"></div></div>
                                                 <div class="digi-process-scan-current" x-show="scanRunning"><span class="spinner-border spinner-border-sm"></span><span x-text="scanMessage"></span></div>
                                                 <div class="digi-process-detection-actions" x-show="pageProcessNameSchemaReady && !scanRunning">
@@ -368,7 +371,7 @@
                                                 </div>
                                                 <div class="alert alert-warning digi-page-video-schema-note" x-show="!pageProcessNameSchemaReady"><i class="bi bi-exclamation-triangle"></i> Tabel nama proses per halaman belum ada. Jalankan query <code>database/DIGITALIZATION_process_page_names.sql</code> sebelum deteksi disimpan.</div>
                                             </div>
-                                            <div class="digi-process-page-list" x-show="mediaCode === 'SOP' && processPages.length">
+                                            <div class="digi-process-page-list" x-show="processPages.length">
                                                 <strong>Nama proses setiap halaman</strong>
                                                 <div>
                                                     <template x-for="entry in processPages" :key="entry.page">
@@ -378,20 +381,15 @@
                                                     </template>
                                                 </div>
                                             </div>
-                                            <template x-if="mediaCode === 'SOP'">
-                                                <div>
-                                                    <div class="alert alert-warning digi-process-page-warning" x-show="processPage().status === 'not_detected'"><i class="bi bi-exclamation-triangle"></i> PROSES tidak terdeteksi di halaman ini. Isi jika diketahui atau biarkan kosong; pratinjau PDF ada di samping.</div>
-                                                    <label class="digi-process-name-label">Nama proses halaman ini (opsional)
-                                                        <input class="form-control" type="text" maxlength="255" x-model="processName" placeholder="Isi nama proses dari baris PROSES :">
-                                                    </label>
-                                                    <p class="digi-process-name-help"><i class="bi bi-info-circle"></i> Hasil disimpan ke database dan bisa dicari di katalog.</p>
-                                                    <button type="button" class="btn btn-sm btn-primary mb-2" :disabled="!pageProcessNameSchemaReady || savingProcessName || scanRunning" @click="saveCurrentProcessName()"><i class="bi bi-save"></i> <span x-text="savingProcessName ? 'Menyimpan…' : 'Simpan Nama Proses'"></span></button>
-                                                    <div class="small text-danger mb-2" x-show="processNameSaveError" x-text="processNameSaveError"></div>
-                                                </div>
-                                            </template>
-                                            <template x-if="mediaCode !== 'SOP'">
-                                                <div><label class="digi-process-name-label">Nama proses dari PDF<input class="form-control" type="text" :value="processName" readonly></label><p class="digi-process-name-help"><i class="bi bi-info-circle"></i> Deteksi otomatis proses belum diaktifkan untuk media ini.</p></div>
-                                            </template>
+                                            <div>
+                                                <div class="alert alert-warning digi-process-page-warning" x-show="processPage().status === 'not_detected'"><i class="bi bi-exclamation-triangle"></i> PROSES tidak terdeteksi di halaman ini. Isi jika diketahui atau biarkan kosong; pratinjau PDF ada di samping.</div>
+                                                <label class="digi-process-name-label">Nama proses halaman ini (opsional)
+                                                    <input class="form-control" type="text" maxlength="255" x-model="processName" placeholder="Isi nama proses dari baris PROSES :">
+                                                </label>
+                                                <p class="digi-process-name-help"><i class="bi bi-info-circle"></i> Hasil disimpan ke database dan bisa dicari di katalog.</p>
+                                                <button type="button" class="btn btn-sm btn-primary mb-2" :disabled="!pageProcessNameSchemaReady || savingProcessName || scanRunning" @click="saveCurrentProcessName()"><i class="bi bi-save"></i> <span x-text="savingProcessName ? 'Menyimpan…' : 'Simpan Nama Proses'"></span></button>
+                                                <div class="small text-danger mb-2" x-show="processNameSaveError" x-text="processNameSaveError"></div>
+                                            </div>
                                             <template x-if="videoForPage()">
                                                 <div class="digi-page-video-existing"><i class="bi bi-camera-video-fill"></i><a :href="videoForPage()?.url" target="_blank" rel="noopener"><span x-text="videoForPage()?.name"></span></a><small x-text="(videoForPage()?.process_name ? videoForPage().process_name + ' · ' : '') + (videoForPage()?.size ? (videoForPage().size / 1048576).toFixed(1) + ' MB' : '')"></small></div>
                                             </template>
@@ -454,4 +452,29 @@ body:has(.digi-model-management) .app-main,body:has(.digi-model-management) .app
 @media(max-width:600px){.digi-process-page-list button{grid-template-columns:64px minmax(0,1fr)}.digi-process-page-list button small{grid-column:2}}
 @media(max-width:700px){.digi-process-picker-row{align-items:stretch;flex-direction:column}.digi-picker-field{align-items:stretch;flex-wrap:wrap}.digi-picker-field>.form-label{width:100%;flex-basis:100%}.digi-picker-field>.digi-attach-process{display:flex;width:100%;align-items:stretch;flex-direction:column;gap:7px}.digi-picker-field>.digi-attach-process label{width:100%}.digi-picker-submit-row>.btn{width:100%}.digi-new-media-form,.digi-new-process-form{align-items:stretch;flex-direction:column}.digi-new-media-form label,.digi-new-process-form label{width:100%}}
 </style>
+<style>
+.digi-document-row.is-uploading{flex-wrap:wrap;border-color:#98baf2;background:#f8fbff}
+.digi-document-replace-progress{display:flex;align-items:center;gap:9px;flex:0 0 100%;order:5;padding:9px 10px;border-radius:8px;background:#edf4ff;color:#1b4e8f;font-size:.72rem}
+.digi-document-replace-progress[hidden]{display:none}
+.digi-document-replace-progress>.spinner-border{flex:none;color:#1765ef}
+.digi-document-replace-progress small{color:#71839a}
+.digi-document-row.is-uploading>form{pointer-events:none;opacity:.6}
+</style>
+@push('scripts')
+<script>
+window.startDocumentReplacement = function (input) {
+    if (!input.files || !input.files.length) return;
+
+    const form = input.form;
+    const row = input.closest('.digi-document-row');
+    const progress = row?.querySelector('.digi-document-replace-progress');
+    const status = row?.querySelector('.digi-document-replace-status');
+    if (row) row.classList.add('is-uploading');
+    if (progress) progress.hidden = false;
+    if (status) status.textContent = 'Mengunggah ' + input.files[0].name + ' dan menyimpan perubahan…';
+
+    requestAnimationFrame(() => requestAnimationFrame(() => form.submit()));
+};
+</script>
+@endpush
 @endpush

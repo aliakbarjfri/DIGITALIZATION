@@ -79,9 +79,6 @@
                         <i class="bi bi-list"></i>
                     </a>
                 </li>
-                <li class="nav-item">
-                    <a href="{{ route('areas.index') }}" class="nav-link">LEAN MEDIA</a>
-                </li>
             </ul>
             <ul class="navbar-nav ms-auto align-items-center">
                 <li class="nav-item">
@@ -95,7 +92,7 @@
 
     <aside class="app-sidebar iot-dark-sidebar shadow" id="display_sidebar" data-bs-theme="dark">
         <div class="sidebar-brand">
-            <a href="{{ route('areas.index') }}" class="brand-link">
+            <a href="{{ route('dashboard') }}" class="brand-link">
                 <img src="{{ asset('qco-template/img/Logo PWI.png') }}" alt="Logo PWI"
                      class="brand-image rounded-circle bg-white p-1 shadow-sm">
                 <span class="brand-text fw-semibold">PT. PWI 2</span>

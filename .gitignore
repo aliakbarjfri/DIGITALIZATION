@@ -1,24 +1,64 @@
+# =====================================
+# LOGS
+# =====================================
 *.log
+
+# =====================================
+# OS FILES
+# =====================================
 .DS_Store
+Thumbs.db
+
+# =====================================
+# ENVIRONMENT & SECRET FILES
+# =====================================
 .env
-.env.backup
-.env.production
+.env.*
+!.env.example
+/auth.json
+
+# =====================================
+# IDE & EDITOR
+# =====================================
 .phpactor.json
 .phpunit.result.cache
 /.fleet
 /.idea
 /.nova
-/.phpunit.cache
 /.vscode
 /.zed
-/auth.json
+/.phpunit.cache
+
+# =====================================
+# DEPENDENCIES
+# =====================================
 /node_modules
+/vendor
+
+# =====================================
+# LARAVEL GENERATED FILES
+# =====================================
 /public/build
 /public/hot
 /public/storage
 /storage/*.key
 /storage/pail
-/vendor
+
+# =====================================
+# DATABASE BACKUP & DUMP
+# =====================================
+/database/*.bak
+/database/*.sql
+
+# =====================================
+# HOMESTEAD
+# =====================================
 Homestead.json
 Homestead.yaml
-Thumbs.db
+
+# =====================================
+# SERVER-SPECIFIC CONFIGURATION
+# =====================================
+composer.json
+composer.lock
+vite.config.js

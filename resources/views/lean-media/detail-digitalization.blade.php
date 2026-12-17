@@ -131,7 +131,14 @@
         this.pdfLoading = true;
         try {
             const response = await fetch(this.activeDocument().infoUrl, { headers: { 'Accept': 'application/json' } });
-            if (!response.ok) throw new Error('Info halaman PDF tidak dapat dibaca.');
+            if (!response.ok) {
+                let detail = '';
+                try {
+                    const error = await response.json();
+                    detail = error.message || error.error || '';
+                } catch {}
+                throw new Error(detail || `Info halaman PDF gagal dimuat (HTTP ${response.status}).`);
+            }
             const data = await response.json();
             if (request === this.pdfRequest) {
                 this.pdfPageCount = Number(data.page_count) || 1;
